@@ -1,12 +1,38 @@
 from datetime import date
 
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.routes import filter_movements_by_date, generate_mock_movements
+from app.routes import (
+    OUTCOME_CATEGORIES,
+    filter_movements_by_date,
+    generate_mock_movements,
+    router,
+)
 
 
 client = TestClient(app)
+
+LIST_ITEM_FIELDS = {"create_date", "amount", "operation_type"}
+LISTING_ROUTES = ["/api/metrics", "/api/metrics/b2b", "/api/metrics/b2c"]
+
+
+def expected_list_items(predicate):
+    """Public projection of the internal movements matching ``predicate``.
+
+    Listings no longer echo ``category`` or ``business_type``, so filters are
+    verified against the internal data instead of against the response body.
+    """
+    return [
+        {
+            "create_date": movement.create_date.isoformat(),
+            "amount": movement.amount,
+            "operation_type": movement.operation_type,
+        }
+        for movement in generate_mock_movements(seed=42)
+        if predicate(movement)
+    ]
 
 
 def test_generate_mock_movements_returns_full_year_sorted_data():
@@ -55,7 +81,7 @@ def test_b2b_endpoint_only_returns_b2b_records():
     assert response.status_code == 200
     payload = response.json()
     assert payload
-    assert all(item["business_type"] == "B2B" for item in payload)
+    assert payload == expected_list_items(lambda m: m.business_type == "B2B")
     assert payload == sorted(payload, key=lambda item: item["create_date"])
 
 
@@ -65,7 +91,7 @@ def test_b2c_endpoint_only_returns_b2c_records():
     assert response.status_code == 200
     payload = response.json()
     assert payload
-    assert all(item["business_type"] == "B2C" for item in payload)
+    assert payload == expected_list_items(lambda m: m.business_type == "B2C")
     assert payload == sorted(payload, key=lambda item: item["create_date"])
 
 
@@ -75,7 +101,7 @@ def test_metrics_endpoint_filters_by_category():
     assert response.status_code == 200
     payload = response.json()
     assert payload
-    assert all(item["category"] == "sales" for item in payload)
+    assert payload == expected_list_items(lambda m: m.category == "sales")
 
 
 def test_metrics_endpoint_filters_by_operation_type():
@@ -96,9 +122,12 @@ def test_b2b_endpoint_combines_new_filters():
     assert response.status_code == 200
     payload = response.json()
     assert payload
-    assert all(item["business_type"] == "B2B" for item in payload)
     assert all(item["operation_type"] == "outcome" for item in payload)
-    assert all(item["category"] == "suppliers" for item in payload)
+    assert payload == expected_list_items(
+        lambda m: m.business_type == "B2B"
+        and m.operation_type == "outcome"
+        and m.category == "suppliers"
+    )
 
 
 def test_metrics_facets_returns_filter_options_and_date_range():
@@ -151,7 +180,8 @@ def test_top_categories_returns_limited_sorted_categories():
     payload = response.json()
     assert len(payload) == 3
     assert payload[0]["total_amount"] >= payload[1]["total_amount"]
-    assert all(item["operation_type"] == "outcome" for item in payload)
+    assert all(set(item.keys()) == {"category", "total_amount"} for item in payload)
+    assert all(item["category"] in OUTCOME_CATEGORIES for item in payload)
 
 
 def test_metrics_comparison_returns_delta_fields():
@@ -187,3 +217,39 @@ def test_metrics_alerts_returns_anomaly_candidates():
             "baseline_average",
             "increase_ratio",
         }
+
+
+def test_every_route_declares_an_explicit_response_model():
+    api_routes = [route for route in router.routes if isinstance(route, APIRoute)]
+
+    assert len(api_routes) == 9
+    missing = [route.path for route in api_routes if route.response_model is None]
+    assert missing == []
+
+
+def test_every_documented_response_points_to_a_named_schema():
+    for path, operations in app.openapi()["paths"].items():
+        for method, operation in operations.items():
+            schema = operation["responses"]["200"]["content"]["application/json"][
+                "schema"
+            ]
+            target = schema["items"] if schema.get("type") == "array" else schema
+
+            assert "$ref" in target, f"{method.upper()} {path} returns an untyped body"
+
+
+def test_internal_movement_model_is_not_part_of_the_public_contract():
+    public_schemas = app.openapi()["components"]["schemas"]
+
+    assert "FinancialMovement" not in public_schemas
+    assert set(public_schemas["MovementListItem"]["properties"]) == LIST_ITEM_FIELDS
+
+
+def test_listing_endpoints_return_only_the_list_item_fields():
+    for path in LISTING_ROUTES:
+        response = client.get(path)
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload
+        assert all(set(item.keys()) == LIST_ITEM_FIELDS for item in payload), path
