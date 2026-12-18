@@ -3,63 +3,52 @@ from __future__ import annotations
 import random
 from collections import defaultdict
 from datetime import date, timedelta
-from typing import Literal
 
-from fastapi import APIRouter, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Query, Response
+from pydantic import BaseModel, TypeAdapter
 
-OperationType = Literal["income", "outcome"]
-Category = Literal["suppliers", "sales",
-                   "operational", "administrative", "others"]
-BusinessType = Literal["B2B", "B2C"]
-GroupBy = Literal["day", "week", "month"]
+from app.cache import TTLCache
+
+from app.schemas import (
+    BusinessType,
+    Category,
+    GroupBy,
+    HealthResponse,
+    MetricsAlert,
+    MetricsComparison,
+    MetricsFacets,
+    MetricsSummaryItem,
+    MovementListItem,
+    OperationType,
+    TopCategoryItem,
+)
 
 OUTCOME_CATEGORIES = ["suppliers", "operational", "administrative", "others"]
+
+# The mock data only changes when the day does, so the dataset could live much
+# longer. Five minutes keeps it fresh enough if this is ever backed by real data.
+DATASET_TTL_SECONDS = 300
+# Aggregated dashboard figures: being up to a minute behind is acceptable.
+RESPONSE_TTL_SECONDS = 60
+
+_dataset_cache = TTLCache(DATASET_TTL_SECONDS, max_entries=4)
+_response_cache = TTLCache(RESPONSE_TTL_SECONDS, max_entries=256)
 
 router = APIRouter()
 
 
 class FinancialMovement(BaseModel):
+    """Internal representation of a movement.
+
+    Used for generation, filtering and aggregation only. It is never declared
+    as a ``response_model``: listings go out as ``MovementListItem``.
+    """
+
     create_date: date
     amount: float
     operation_type: OperationType
     category: Category
     business_type: BusinessType
-
-
-class MetricsFacets(BaseModel):
-    operation_types: list[OperationType]
-    business_types: list[BusinessType]
-    categories: list[Category]
-    min_date: date
-    max_date: date
-
-
-class MetricsSummaryItem(BaseModel):
-    period: str
-    income: float
-    outcome: float
-    net: float
-
-
-class TopCategoryItem(BaseModel):
-    category: Category
-    operation_type: OperationType
-    total_amount: float
-
-
-class MetricsComparison(BaseModel):
-    current_period: float
-    previous_period: float
-    delta_abs: float
-    delta_pct: float | None
-
-
-class MetricsAlert(BaseModel):
-    period: str
-    outcome_total: float
-    baseline_average: float
-    increase_ratio: float
 
 
 def _year_for_month(month: int, today: date) -> int:
@@ -104,6 +93,49 @@ def generate_mock_movements(seed: int | None = None) -> list[FinancialMovement]:
     return movements
 
 
+def get_movements() -> list[FinancialMovement]:
+    """Movements shared by every endpoint, generated once and then reused.
+
+    The key includes today's date because the generated dates depend on it:
+    when the day changes the previous dataset is simply never asked for again.
+    """
+    movements, _ = _dataset_cache.get_or_compute(
+        ("movements", date.today()),
+        lambda: tuple(generate_mock_movements(seed=42)),
+    )
+    return list(movements)
+
+
+def invalidate_metrics_cache() -> None:
+    """Forget everything cached. Call it whenever the underlying data changes.
+
+    There are no write endpoints yet; the day one is added it has to call this.
+    """
+    _dataset_cache.clear()
+    _response_cache.clear()
+
+
+def cached_json_response(key: tuple, adapter: TypeAdapter, build) -> Response:
+    """Serve an already serialized body, building it only on a cache miss.
+
+    Storing the JSON bytes (not the objects) is what saves the work: on a hit
+    there is nothing to filter, validate or serialize again.
+    """
+    body, hit = _response_cache.get_or_compute(
+        (date.today(), *key),
+        lambda: adapter.dump_json(build()),
+    )
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={"X-Cache": "HIT" if hit else "MISS"},
+    )
+
+
+_movement_list_adapter = TypeAdapter(list[MovementListItem])
+_summary_adapter = TypeAdapter(list[MetricsSummaryItem])
+
+
 def filter_movements_by_date(
     movements: list[FinancialMovement],
     start_date: date | None,
@@ -145,6 +177,11 @@ def filter_movements(
 
 def ensure_chronological_order(movements: list[FinancialMovement]) -> list[FinancialMovement]:
     return sorted(movements, key=lambda item: item.create_date)
+
+
+def to_list_items(movements: list[FinancialMovement]) -> list[MovementListItem]:
+    """Project internal movements onto the public listing schema."""
+    return [MovementListItem.model_validate(movement) for movement in movements]
 
 
 def build_metrics_facets(movements: list[FinancialMovement]) -> MetricsFacets:
@@ -201,7 +238,6 @@ def build_top_categories(
     return [
         TopCategoryItem(
             category=category,
-            operation_type=operation_type,
             total_amount=round(total_amount, 2),
         )
         for category, total_amount in ordered[:limit]
@@ -240,28 +276,34 @@ def detect_outcome_alerts(
     return alerts
 
 
-@router.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+@router.get("/health", response_model=HealthResponse)
+def health() -> HealthResponse:
+    return HealthResponse(status="ok")
 
 
-@router.get("/api/metrics", response_model=list[FinancialMovement])
+@router.get("/api/metrics", response_model=list[MovementListItem])
 def get_metrics(
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
     category: Category | None = Query(default=None),
     operation_type: OperationType | None = Query(default=None),
-) -> list[FinancialMovement]:
-    movements = generate_mock_movements(seed=42)
-    filtered = filter_movements(
-        movements, start_date, end_date, category, operation_type
+) -> Response:
+    def build() -> list[MovementListItem]:
+        filtered = filter_movements(
+            get_movements(), start_date, end_date, category, operation_type
+        )
+        return to_list_items(ensure_chronological_order(filtered))
+
+    return cached_json_response(
+        ("metrics", start_date, end_date, category, operation_type),
+        _movement_list_adapter,
+        build,
     )
-    return ensure_chronological_order(filtered)
 
 
 @router.get("/api/metrics/facets", response_model=MetricsFacets)
 def get_metrics_facets() -> MetricsFacets:
-    movements = generate_mock_movements(seed=42)
+    movements = get_movements()
     return build_metrics_facets(movements)
 
 
@@ -273,15 +315,22 @@ def get_metrics_summary(
     category: Category | None = Query(default=None),
     operation_type: OperationType | None = Query(default=None),
     business_type: BusinessType | None = Query(default=None),
-) -> list[MetricsSummaryItem]:
-    movements = generate_mock_movements(seed=42)
-    if business_type is not None:
-        movements = [
-            item for item in movements if item.business_type == business_type]
-    filtered = filter_movements(
-        movements, start_date, end_date, category, operation_type
+) -> Response:
+    def build() -> list[MetricsSummaryItem]:
+        movements = get_movements()
+        if business_type is not None:
+            movements = [
+                item for item in movements if item.business_type == business_type]
+        filtered = filter_movements(
+            movements, start_date, end_date, category, operation_type
+        )
+        return summarize_movements(filtered, group_by)
+
+    return cached_json_response(
+        ("summary", group_by, start_date, end_date, category, operation_type, business_type),
+        _summary_adapter,
+        build,
     )
-    return summarize_movements(filtered, group_by)
 
 
 @router.get("/api/metrics/categories/top", response_model=list[TopCategoryItem])
@@ -292,7 +341,7 @@ def get_top_categories(
     end_date: date | None = Query(default=None),
     business_type: BusinessType | None = Query(default=None),
 ) -> list[TopCategoryItem]:
-    movements = generate_mock_movements(seed=42)
+    movements = get_movements()
     if business_type is not None:
         movements = [
             item for item in movements if item.business_type == business_type]
@@ -308,7 +357,7 @@ def get_metrics_comparison(
     end_date: date = Query(...),
     business_type: BusinessType | None = Query(default=None),
 ) -> MetricsComparison:
-    movements = generate_mock_movements(seed=42)
+    movements = get_movements()
     if business_type is not None:
         movements = [
             item for item in movements if item.business_type == business_type]
@@ -347,7 +396,7 @@ def get_metrics_alerts(
     end_date: date | None = Query(default=None),
     business_type: BusinessType | None = Query(default=None),
 ) -> list[MetricsAlert]:
-    movements = generate_mock_movements(seed=42)
+    movements = get_movements()
     if business_type is not None:
         movements = [
             item for item in movements if item.business_type == business_type]
@@ -359,33 +408,33 @@ def get_metrics_alerts(
     return detect_outcome_alerts(summary, threshold)
 
 
-@router.get("/api/metrics/b2b", response_model=list[FinancialMovement])
+@router.get("/api/metrics/b2b", response_model=list[MovementListItem])
 def get_b2b_metrics(
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
     category: Category | None = Query(default=None),
     operation_type: OperationType | None = Query(default=None),
-) -> list[FinancialMovement]:
+) -> list[MovementListItem]:
     movements = [
-        movement for movement in generate_mock_movements(seed=42) if movement.business_type == "B2B"
+        movement for movement in get_movements() if movement.business_type == "B2B"
     ]
     filtered = filter_movements(
         movements, start_date, end_date, category, operation_type
     )
-    return ensure_chronological_order(filtered)
+    return to_list_items(ensure_chronological_order(filtered))
 
 
-@router.get("/api/metrics/b2c", response_model=list[FinancialMovement])
+@router.get("/api/metrics/b2c", response_model=list[MovementListItem])
 def get_b2c_metrics(
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
     category: Category | None = Query(default=None),
     operation_type: OperationType | None = Query(default=None),
-) -> list[FinancialMovement]:
+) -> list[MovementListItem]:
     movements = [
-        movement for movement in generate_mock_movements(seed=42) if movement.business_type == "B2C"
+        movement for movement in get_movements() if movement.business_type == "B2C"
     ]
     filtered = filter_movements(
         movements, start_date, end_date, category, operation_type
     )
-    return ensure_chronological_order(filtered)
+    return to_list_items(ensure_chronological_order(filtered))

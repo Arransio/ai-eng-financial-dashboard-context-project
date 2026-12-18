@@ -13,22 +13,16 @@ const sampleMovements: FinancialMovement[] = [
     create_date: "2024-01-10",
     amount: 1000,
     operation_type: "income",
-    category: "sales",
-    business_type: "B2B",
   },
   {
     create_date: "2024-01-15",
     amount: 250,
     operation_type: "outcome",
-    category: "suppliers",
-    business_type: "B2B",
   },
   {
     create_date: "2024-02-01",
     amount: 500,
     operation_type: "income",
-    category: "sales",
-    business_type: "B2C",
   },
 ];
 
@@ -50,8 +44,6 @@ describe("computeKPIs", () => {
         create_date: "2024-03-05",
         amount: 350,
         operation_type: "outcome",
-        category: "operational",
-        business_type: "B2B",
       },
     ];
 
@@ -67,22 +59,16 @@ describe("computeMonthlyData", () => {
         create_date: "2026-01-08",
         amount: 300,
         operation_type: "income",
-        category: "sales",
-        business_type: "B2C",
       },
       {
         create_date: "2025-12-05",
         amount: 200,
         operation_type: "outcome",
-        category: "operational",
-        business_type: "B2B",
       },
       {
         create_date: "2025-12-03",
         amount: 1000,
         operation_type: "income",
-        category: "sales",
-        business_type: "B2B",
       },
     ];
     const monthlyData = computeMonthlyData(unsortedCrossYearMovements);
@@ -108,8 +94,6 @@ describe("computeMonthlyData", () => {
         create_date: "2024-03-05",
         amount: 350,
         operation_type: "outcome",
-        category: "operational",
-        business_type: "B2B",
       },
     ];
 
